@@ -190,6 +190,90 @@ digests with the classic image store, so compose would otherwise try to pull
 the images. The digests are verified when the images are pulled during the
 build and are recorded in `images.txt` and `manifest.json`.
 
+## Testing an immich branch
+
+To try changes from a branch that is not released yet (e.g. from your own
+fork), you don't need a bundle built from that branch. Deploy a normal bundle
+as a separate test instance, build only the server image from the branch and
+switch the instance to it with a compose override file. Postgres, valkey, the
+machine-learning image and the models stay as they are in the bundle. The web
+UI is part of the server image, so web changes are included.
+
+This works as long as the branch only changes the server and the web UI
+(nothing under `machine-learning/` or `docker/`). Check with
+`git diff <base> <branch> -- machine-learning docker`.
+
+The example uses the branch `claude/happy-hawking-kwd97p` of
+`mrwiora/immich`.
+
+**1. Build the server image** on a machine with internet access. The build
+downloads base images and packages, so it can't run on the offline host. It
+takes 15–30 minutes and needs a few GB of RAM and about 10 GB of free disk.
+
+```sh
+git clone --depth 1 --branch claude/happy-hawking-kwd97p https://github.com/mrwiora/immich immich-src
+cd immich-src
+docker build -f server/Dockerfile -t immich-server-test:happy-hawking \
+  --build-arg BUILD_SOURCE_REF=claude/happy-hawking-kwd97p \
+  --build-arg BUILD_SOURCE_COMMIT="$(git rev-parse HEAD)" .
+docker save immich-server-test:happy-hawking | gzip > immich-server-happy-hawking.tar.gz
+```
+
+Copy `immich-server-happy-hawking.tar.gz` to the offline host. If the host has
+internet access, build there and skip `docker save`/`docker load`.
+
+**2. Deploy a test instance** from the newest bundle you have, with its own
+name, directory and port. Don't start it yet (add `--skip-load` if the
+bundle's images are already loaded on this host):
+
+```sh
+./deploy.sh --name test --dir /srv/immich/test --port 2290
+```
+
+**3. Load the branch image and switch the server to it:**
+
+```sh
+docker load -i immich-server-happy-hawking.tar.gz
+cat > /srv/immich/test/docker-compose.override.yml <<'EOF'
+services:
+  immich-server:
+    image: immich-server-test:happy-hawking
+EOF
+cd /srv/immich/test && docker compose up -d --pull never
+```
+
+`docker compose` reads `docker-compose.override.yml` automatically when it
+runs in that directory, and `deploy.sh` never touches the file, so the
+override survives a redeploy. Administration → Server Info shows the branch
+commit. The reported version is the one in the branch's `server/package.json`
+(e.g. 3.3.0 for a branch based on `main`).
+
+**After a change on the branch,** repeat step 1, load the new image and
+restart only the server:
+
+```sh
+cd /srv/immich/test && docker compose up -d --pull never immich-server
+```
+
+Keep in mind:
+
+- **Use a test instance with its own database, never a production one.** A
+  branch, and the `main` branch it is usually based on, can contain database
+  migrations that the released version doesn't have. immich refuses to start
+  on a database with a migration it doesn't know, so after running the branch,
+  no official release will start on that database until the migrations are
+  released. To throw the instance away:
+  `cd /srv/immich/test && docker compose down -v`, then delete
+  `/srv/immich/test` (the data folders belong to container users, so you may
+  need `sudo`).
+- **The machine-learning image stays the release image.** The server API
+  towards it rarely changes, so this normally works, but it isn't guaranteed.
+  If face or CLIP jobs fail, use upstream's ML image for the commit the branch
+  is based on: `ghcr.io/immich-app/immich-machine-learning:commit-<sha>`, where
+  `<sha>` is `git merge-base` of the branch and upstream `main`. Pull it on a
+  machine with internet access, transfer it with `docker save`/`docker load`
+  and add it to the override file under `immich-machine-learning:`.
+
 ## Upload
 
 Copy `config.env.example` to `config.env` and set `UPLOAD_TARGET`:
