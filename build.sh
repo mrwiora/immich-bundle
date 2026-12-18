@@ -167,15 +167,43 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# retry N CMD...: registries (ghcr.io) answer bursts with "toomanyrequests"
+retry() {
+  local n=$1 attempt
+  shift
+  for ((attempt = 1; ; attempt++)); do
+    "$@" && return 0
+    (( attempt < n )) || return 1
+    warn "'$*' failed (attempt $attempt/$n), retrying in $((attempt * 30))s"
+    sleep $((attempt * 30))
+  done
+}
+
 dc config -q || die "generated compose file is invalid"
 log "pulling images"
-# registries (ghcr.io) answer bursts with "toomanyrequests" - retry with backoff
-for attempt in 1 2 3 4 5; do
-  dc pull && break
-  (( attempt < 5 )) || die "pulling images failed"
-  warn "pull failed (attempt $attempt/5), retrying in $((attempt * 30))s"
-  sleep $((attempt * 30))
-done
+retry 5 dc pull || die "pulling images failed"
+
+# PostgreSQL major upgrades (14 -> 19 with immich v4) need the -upgrade variant
+# of immich's postgres image for one start: it runs pg_upgrade on the existing
+# cluster. The compose file only names the plain image and the target host is
+# offline, so the variant goes into the bundle too (deploy.sh switches to it).
+pg_major() { # PG_MAJOR of a local image
+  docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" | sed -n 's/^PG_MAJOR=//p'
+}
+DB_IMAGE_REF=$(dc config --format json | jq -r '.services.database.image // empty')
+[[ -n $DB_IMAGE_REF ]] || die "compose file has no 'database' service"
+DB_IMAGE=${DB_IMAGE_REF%@sha256:*}   # as in the bundle's compose file (strip_digests)
+DB_MAJOR=$(pg_major "$DB_IMAGE_REF")
+[[ $DB_MAJOR =~ ^[0-9]+$ ]] || die "could not read PG_MAJOR of $DB_IMAGE_REF"
+DB_UPGRADE_IMAGE=""
+# immich shipped PostgreSQL 14 up to v3, so every newer major needs the variant
+if [[ $DB_IMAGE == ghcr.io/immich-app/postgres:* && $DB_IMAGE != *-upgrade ]] && (( DB_MAJOR > 14 )); then
+  DB_UPGRADE_IMAGE=$DB_IMAGE-upgrade
+  log "pulling $DB_UPGRADE_IMAGE (upgrades the database of existing instances)"
+  retry 5 docker pull -q "$DB_UPGRADE_IMAGE" >/dev/null || die "pulling $DB_UPGRADE_IMAGE failed"
+  [[ $(pg_major "$DB_UPGRADE_IMAGE") == "$DB_MAJOR" ]] ||
+    die "$DB_UPGRADE_IMAGE is not PostgreSQL $DB_MAJOR"
+fi
 log "starting build instance '$BUILD_NAME' on $BUILD_PORT"
 dc up -d
 
@@ -298,6 +326,7 @@ tar -czf "$BUNDLE/models.tar.gz" -C "$WORK_DIR/$TAG/cache" .
 # ------------------------------------------------------ export images -------
 log "exporting docker images"
 mapfile -t REFS < <(dc config --images | sort -u)
+if [[ -n $DB_UPGRADE_IMAGE ]]; then REFS+=("$DB_UPGRADE_IMAGE"); fi
 : >"$BUNDLE/images.txt"
 TAGGED=()
 for ref in "${REFS[@]}"; do
@@ -320,12 +349,21 @@ strip_digests "$BUNDLE/docker-compose.yml"
 set_env "$BUNDLE/example.env" IMMICH_VERSION "$TAG"
 mkdir -p "$BUNDLE/patches" && cp "$ROOT"/patches/* "$BUNDLE/patches/"
 cp "$ROOT/deploy.sh" "$BUNDLE/deploy.sh"
+{ # read by deploy.sh to upgrade the database cluster of existing instances
+  echo "# written by build.sh, read by deploy.sh"
+  echo "DB_IMAGE=$DB_IMAGE"
+  echo "DB_MAJOR=$DB_MAJOR"
+  echo "DB_UPGRADE_IMAGE=$DB_UPGRADE_IMAGE"
+} >"$BUNDLE/postgres.env"
 mkdir -p "$BUNDLE/lib" && cp "$ROOT/lib/common.sh" "$BUNDLE/lib/common.sh"
 
 jq -n --arg tag "$TAG" --arg server "$SERVER_VERSION" \
   --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg host "$(hostname)" \
   --arg arch "$(uname -m)" --rawfile images "$BUNDLE/images.txt" \
+  --arg pgmajor "$DB_MAJOR" --arg pgupgrade "$DB_UPGRADE_IMAGE" \
   '{immich_version:$tag, server_version:$server, built_at:$built, built_on:$host, arch:$arch,
+    postgres_major:($pgmajor | tonumber),
+    postgres_upgrade_image:(if $pgupgrade == "" then null else $pgupgrade end),
     images: ($images | split("\n") | map(select(length>0) | split("\t")
              | {ref:.[0], id:.[1], source:.[2]}))}' >"$BUNDLE/manifest.json"
 
