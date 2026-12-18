@@ -108,7 +108,7 @@ follow the latest release:
 
 | file | purpose |
 |---|---|
-| `images.tar.gz` | `docker save` of all images (server, ML, valkey, postgres) |
+| `images.tar.gz` | `docker save` of all images (server, ML, valkey, postgres, and from immich v4 on also postgres `-upgrade`) |
 | `models.tar.gz` | ML model cache (clip, facial-recognition, ocr, …) |
 | `docker-compose.yml` | upstream file with `patches/docker-compose.patch` applied (see below) |
 | `example.env` | upstream env with `IMMICH_VERSION` pinned, plus `patches/env.additions` |
@@ -116,6 +116,7 @@ follow the latest release:
 | `docker-compose.upstream.yml`, `example.upstream.env` | unmodified upstream files |
 | `hwaccel.*.yml` | upstream hardware acceleration files (if present) |
 | `deploy.sh`, `lib/` | installer for the offline host |
+| `postgres.env` | the database image, its PostgreSQL major and the `-upgrade` image (read by `deploy.sh`) |
 | `manifest.json`, `images.txt` | version, build info, image references and IDs |
 | `SHA256SUMS` | checksums of all of the above |
 
@@ -144,6 +145,31 @@ bundle. It keeps your `.env` and only updates `IMMICH_VERSION`, the compose
 file and the models. It saves `.bak` copies of the previous `.env` and
 compose file. Back up the database and read the immich release notes before
 upgrading.
+
+**PostgreSQL major upgrades:** immich v4 moved from PostgreSQL 14 to 19. The
+release's compose file names the plain PostgreSQL 19 image, which refuses to
+start on a PostgreSQL 14 cluster (`Found PostgreSQL 14 in
+/var/lib/postgresql/data, but no cluster in /var/lib/postgresql/data/19`, and
+then immich fails with `getaddrinfo ENOTFOUND database`). Upstream's release
+notes ask you to switch to the `-upgrade` image by hand. The bundle does this
+for you:
+
+- `build.sh` also bundles immich's `postgres:<tag>-upgrade` image, because the
+  target host has no internet access.
+- On an upgrade, `deploy.sh` looks into `DB_DATA_LOCATION`. If the cluster there
+  is older than the bundle's PostgreSQL, it checks that the volume has room
+  for a copy of the database and sets the `-upgrade` image in the compose file.
+  It stops if the cluster is newer than the bundle's PostgreSQL (no
+  downgrades).
+- On its next start the database runs `pg_upgrade` (check with `docker compose
+  logs database`), puts the new cluster in `DB_DATA_LOCATION/19` and keeps the
+  old one as `DB_DATA_LOCATION/14.bak`.
+- Run `deploy.sh` once more with the same options (`--skip-load` is enough).
+  It finds the upgraded cluster and goes back to the plain image. Delete the
+  `.bak` folder once you no longer need to roll back.
+
+An instance that is already stuck on that error is fixed the same way: deploy
+a bundle built with this version of `build.sh` over it.
 
 ### Changes to the upstream compose file
 

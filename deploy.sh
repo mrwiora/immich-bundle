@@ -31,6 +31,12 @@ Usage: $0 --name NAME [options]
 If DIR already contains a .env the instance is upgraded: docker-compose.yml is
 replaced, IMMICH_VERSION is updated and the model cache is refreshed. Your
 .env (passwords, locations) is kept.
+
+If the database folder holds an older PostgreSQL major than this bundle's
+(e.g. 14 -> 19 with immich v4), the database runs the bundled -upgrade image
+on its next start, which upgrades it with pg_upgrade and keeps the old cluster
+as a .bak folder. Run deploy.sh once more afterwards to go back to the plain
+image.
 EOF
 }
 
@@ -65,11 +71,73 @@ mkdir -p "$DIR"
 UPGRADE=0
 [[ -f $DIR/.env ]] && UPGRADE=1
 
+# ------------------------------------------------- postgres major upgrade --
+# An instance from an older bundle may hold a cluster of an older PostgreSQL
+# major (14 up to immich v3). The plain image refuses to start on it. The
+# -upgrade variant runs pg_upgrade on start (copying the data, so the volume
+# needs that much free space), moves the old cluster to <major>.bak and keeps
+# the new one in <DB_DATA_LOCATION>/<major>, which the plain image then runs.
+DB_IMAGE=$(get_env "$HERE/postgres.env" DB_IMAGE 2>/dev/null || true)
+DB_MAJOR=$(get_env "$HERE/postgres.env" DB_MAJOR 2>/dev/null || true)
+DB_UPGRADE_IMAGE=$(get_env "$HERE/postgres.env" DB_UPGRADE_IMAGE 2>/dev/null || true)
+DB_UPGRADE=0
+DB_DIR=""
+if [[ $UPGRADE == 1 && -n $DB_IMAGE && -n $DB_MAJOR ]]; then
+  DB_DIR=$(get_env "$DIR/.env" DB_DATA_LOCATION)
+  [[ -z $DB_DIR || $DB_DIR == /* ]] || DB_DIR=$DIR/${DB_DIR#./}
+fi
+if [[ -n $DB_DIR && -d $DB_DIR ]]; then
+  docker image inspect "$DB_IMAGE" >/dev/null 2>&1 ||
+    die "image $DB_IMAGE is not loaded - run without --skip-load"
+  # the data folder belongs to the container's postgres user: look from inside.
+  # Prints "<major> <folder>" per cluster, then "<used KiB> <free KiB>".
+  # Same folders as immich's entrypoint; <major>.bak backups do not match.
+  # shellcheck disable=SC2016
+  probe=$(docker run --rm --network none --user 0 --entrypoint sh -v "$DB_DIR:/d:ro" "$DB_IMAGE" -c '
+    for f in /d/PG_VERSION /d/[0-9][0-9]/PG_VERSION; do
+      [ -s "$f" ] && echo "$(cat "$f") ${f%/PG_VERSION}"
+    done
+    echo "$(du -sk /d | cut -f1) $(df -Pk /d | awk "NR==2 {print \$4}")"') ||
+    die "could not inspect the database folder $DB_DIR"
+  has_current=0
+  older=""
+  while read -r major folder; do
+    [[ $folder == /d* ]] || continue   # the size line
+    if (( major == DB_MAJOR )); then
+      has_current=1
+    elif (( major > DB_MAJOR )); then
+      die "$DB_DIR holds PostgreSQL $major, newer than this bundle's $DB_MAJOR - downgrades are not possible"
+    else
+      older+="${older:+, }$major"
+    fi
+  done <<<"$probe"
+  if [[ $has_current == 0 && -n $older ]]; then
+    [[ -n $DB_UPGRADE_IMAGE ]] ||
+      die "$DB_DIR holds PostgreSQL $older, but this bundle has no image to upgrade it to $DB_MAJOR"
+    read -r used free < <(tail -n1 <<<"$probe")
+    (( free > used * 11 / 10 )) ||
+      die "upgrading PostgreSQL $older -> $DB_MAJOR copies the database: $DB_DIR needs" \
+        "$((used * 11 / 10 / 1024)) MiB free, has $((free / 1024)) MiB"
+    docker image inspect "$DB_UPGRADE_IMAGE" >/dev/null 2>&1 ||
+      die "image $DB_UPGRADE_IMAGE is not loaded - run without --skip-load"
+    DB_UPGRADE=1
+    warn "database: PostgreSQL $older in $DB_DIR is upgraded to $DB_MAJOR on the next start"
+  fi
+fi
+
 if [[ -f $DIR/docker-compose.yml ]]; then
   cp "$DIR/docker-compose.yml" "$DIR/docker-compose.yml.bak"
 fi
 # already patched at build time (patches/); the instance name comes from .env
 cp "$HERE/docker-compose.yml" "$DIR/docker-compose.yml"
+if [[ $DB_UPGRADE == 1 ]]; then # exact match of the image reference, no regex
+  awk -v img="$DB_IMAGE" -v up="$DB_UPGRADE_IMAGE" '
+    $1 == "image:" && $2 == img { print substr($0, 1, index($0, img) - 1) up; n++; next }
+    { print }
+    END { exit n == 1 ? 0 : 1 }' "$DIR/docker-compose.yml" >"$DIR/docker-compose.yml.tmp" ||
+    die "could not find 'image: $DB_IMAGE' in docker-compose.yml"
+  mv "$DIR/docker-compose.yml.tmp" "$DIR/docker-compose.yml"
+fi
 for f in hwaccel.ml.yml hwaccel.transcoding.yml; do
   [[ -f $HERE/$f ]] && cp "$HERE/$f" "$DIR/$f"
 done
@@ -107,3 +175,14 @@ fi
 
 log "done. instance '$NAME' ($TAG) in $DIR, port $(get_env "$DIR/.env" HOST_PORT)"
 [[ $START == 1 ]] || echo "   start with: cd $DIR && docker compose up -d --pull never"
+if [[ $DB_UPGRADE == 1 ]]; then
+  cat >&2 <<EOF
+   The database is upgraded to PostgreSQL $DB_MAJOR on its first start; follow it with
+     cd $DIR && docker compose logs -f database
+   Wait for "Major upgrade ... complete" and check immich. Then
+   - run this deploy.sh once more with the same options (add --skip-load):
+     it switches back to the plain image $DB_IMAGE
+   - delete the old cluster (the *.bak folder in $DB_DIR, owned by the
+     container user) once you no longer need to roll back
+EOF
+fi
