@@ -92,6 +92,38 @@ dist/immich-bundle-latest.tar           # symlink to the newest bundle
 work/v3.0.1/cache/                      # extracted model cache (plain folder)
 ```
 
+### Build from a repository and branch
+
+To test something that is not released yet, e.g. a branch of your own fork,
+build the bundle from source:
+
+```sh
+./build.sh --source-repo mrwiora/immich --source-ref feat/face-grouping
+```
+
+On GitHub, enter the same under *Actions → Build bundle → Run workflow* as
+`repository` and `branch`, and leave the version empty.
+
+- `--source-ref` can be a branch, a tag or a full commit SHA. Without
+  `--source-repo` it is looked up in `immich-app/immich`. The repository must
+  be public.
+- The server (including the web UI) and machine-learning images are built from
+  that source, the latter for CPU only. The compose file and the database and
+  valkey images are the ones that source uses.
+- The bundle is named after the ref and the commit, e.g.
+  `immich-bundle-source-feat-face-grouping-3f0883b7199b.tar`, and is installed
+  with `deploy.sh` like any other. `manifest.json` records the source.
+- It also needs `git` and `docker buildx`, takes considerably longer than a
+  release bundle and needs about 15 GB more disk space.
+- The build runs the code of that branch, so only use repositories you trust.
+
+> [!WARNING]
+> Deploy such a bundle as a separate test instance, with its own `--name`,
+> `--dir` and `--port`. A branch can change the database in ways that no
+> release knows, and then there is no way back to a release without a backup.
+
+### Follow new releases
+
 If the bundle for the current latest release already exists, `build.sh` does
 nothing unless you pass `--force`. You can therefore run it from cron to always
 follow the latest release:
@@ -287,6 +319,10 @@ only when a new immich release exists.
 - **Upload:** if `UPLOAD_TARGET` is set, the bundle is also sent to your server.
 - **Manual runs:** *Actions → Build bundle → Run workflow* builds any version.
   Tick `force` to rebuild a version that already has a release.
+- **Branches:** a manual run can also
+  [build from a repository and branch](#build-from-a-repository-and-branch).
+  The result is published as a pre-release. Each new commit gets its own, so
+  delete the ones you no longer need.
 
 [`.github/workflows/check.yml`](.github/workflows/check.yml) runs on every
 push and pull request. It runs shellcheck and checks that `patches/` still

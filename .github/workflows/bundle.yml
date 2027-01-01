@@ -15,6 +15,14 @@ on:
         description: 'immich release tag (empty = latest)'
         type: string
         default: ''
+      repository:
+        description: 'public GitHub repository to build from (only used with branch)'
+        type: string
+        default: immich-app/immich
+      branch:
+        description: 'build from this branch, tag or commit instead of a release'
+        type: string
+        default: ''
       force:
         description: 'rebuild even if a release for this version exists'
         type: boolean
@@ -45,6 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      commit: ${{ steps.resolve.outputs.commit }}
       build: ${{ steps.resolve.outputs.build }}
     steps:
       - uses: actions/checkout@v5
@@ -56,10 +65,22 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
+          SOURCE_REPO: ${{ inputs.repository }}   # read by build.sh
+          SOURCE_REF: ${{ inputs.branch }}
           INPUT_FORCE: ${{ inputs.force }}
         run: |
-          tag=${INPUT_VERSION:-$(./build.sh --resolve)}
-          [[ $tag == v* ]] || tag=v$tag
+          commit=
+          if [[ -n $SOURCE_REF ]]; then
+            [[ -z $INPUT_VERSION ]] || { echo "::error::enter either a version or a branch, not both"; exit 1; }
+            resolved=$(./build.sh --resolve)
+            read -r tag commit <<<"$resolved"
+          elif [[ $SOURCE_REPO != immich-app/immich ]]; then
+            echo "::error::a repository needs a branch"; exit 1
+          else
+            tag=${INPUT_VERSION:-$(./build.sh --resolve)}
+            [[ $tag == v* ]] || tag=v$tag
+          fi
+          echo "commit=$commit" >>"$GITHUB_OUTPUT"
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
           if [[ $INPUT_FORCE != true ]] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::notice::$tag already built - skipping"
@@ -77,6 +98,9 @@ jobs:
       TAG: ${{ needs.check.outputs.tag }}
       GITHUB_TOKEN: ${{ github.token }}
       GH_TOKEN: ${{ github.token }}
+      SOURCE_REPO: ${{ inputs.repository }}
+      SOURCE_REF: ${{ inputs.branch }}
+      SOURCE_COMMIT: ${{ needs.check.outputs.commit }}   # what "check" saw, even if the branch has moved
       HAS_UPLOAD: ${{ secrets.UPLOAD_TARGET != '' }}
     steps:
       - uses: actions/checkout@v5
@@ -108,7 +132,12 @@ jobs:
           docker info --format 'docker {{.ServerVersion}}, storage {{.Driver}}, {{.NCPU}} CPUs'
 
       - name: Build bundle
-        run: ./build.sh --version "$TAG" --force
+        run: |
+          if [[ -n $SOURCE_REF ]]; then
+            ./build.sh --force   # SOURCE_* are set above
+          else
+            ./build.sh --version "$TAG" --force
+          fi
 
       - name: Upload to central server
         if: env.HAS_UPLOAD == 'true'
@@ -152,7 +181,11 @@ jobs:
             files+=("$rel/$name.tar.part-"*)
           fi
           {
-            echo "Offline bundle for [immich $TAG](https://github.com/immich-app/immich/releases/tag/$TAG)."
+            if [[ -n $SOURCE_REF ]]; then
+              echo "Offline bundle built from \`$SOURCE_REF\` of [$SOURCE_REPO](https://github.com/$SOURCE_REPO/tree/$SOURCE_COMMIT), commit $SOURCE_COMMIT. This is not an immich release."
+            else
+              echo "Offline bundle for [immich $TAG](https://github.com/immich-app/immich/releases/tag/$TAG)."
+            fi
             echo
             echo '```'
             jq -r '.images[] | "\(.ref)  \(.id[7:19])"' "$rel/$name/manifest.json"
@@ -165,9 +198,11 @@ jobs:
               echo '```'
             fi
           } >"$rel/notes.md"
+          flags=()
+          if [[ -n $SOURCE_REF ]]; then flags=(--prerelease --latest=false); fi
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "immich-bundle $TAG" \
-            --notes-file "$rel/notes.md" --target "$GITHUB_SHA" "${files[@]}"
+            --notes-file "$rel/notes.md" --target "$GITHUB_SHA" "${flags[@]}" "${files[@]}"
 
       - name: Clean up
         if: always()

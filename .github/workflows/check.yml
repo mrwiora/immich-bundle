@@ -29,3 +29,4 @@ jobs:
           # no Actions variables or tokens: plain environment only
           env -i PATH="$PATH" HOME="$HOME" ./build.sh --help >/dev/null
           env -i PATH="$PATH" HOME="$HOME" ./build.sh --resolve
+          env -i PATH="$PATH" HOME="$HOME" ./build.sh --resolve --source-ref main

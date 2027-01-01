@@ -34,6 +34,14 @@ on:
         description: 'immich release tag (empty = latest)'
         required: false
         default: ''
+      repository:
+        description: 'build from source: public GitHub repository (only used with a branch)'
+        required: false
+        default: immich-app/immich
+      branch:
+        description: 'build from source: branch, tag or commit (empty = use the release above)'
+        required: false
+        default: ''
       force:
         description: 'rebuild even if a release for this version exists'
         type: boolean
@@ -51,6 +59,8 @@ jobs:
     uses: mrwiora/immich-bundle/.github/workflows/bundle.yml@main
     with:
       version: ${{ inputs.version || '' }}
+      repository: ${{ inputs.repository || 'immich-app/immich' }}
+      branch: ${{ inputs.branch || '' }}
       force: ${{ inputs.force || false }}
       runner: ${{ vars.BUILD_RUNNER || 'ubuntu-latest' }}
       release_bundle: ${{ vars.RELEASE_BUNDLE != 'false' }}

@@ -11,6 +11,10 @@
 #      patches/docker-compose.patch (multi-instance)
 #      and deploy.sh, tar it up, optionally upload it
 #
+# With --source-ref, a branch, tag or commit is bundled instead of a release: the
+# server and machine-learning images are built from that source, and the compose
+# file comes from there too.
+#
 # Usage: ./build.sh [options]   (see --help)
 set -Eeuo pipefail
 
@@ -39,12 +43,21 @@ FORCE=${FORCE:-0}
 UPLOAD=${UPLOAD:-0}
 RESOLVE_ONLY=0
 GH_REPO=immich-app/immich
+SOURCE_REPO=${SOURCE_REPO:-$GH_REPO}   # only used with SOURCE_REF
+SOURCE_REF=${SOURCE_REF:-}             # empty = bundle a release
+SOURCE_COMMIT=${SOURCE_COMMIT:-}
 
 usage() {
   cat <<EOF
 Usage: $0 [options]
 
   --version TAG    immich release to bundle (default: latest, e.g. v2.1.0)
+  --source-ref REF build the images from this branch, tag or commit instead of
+                   using a release (needs git, takes much longer)
+  --source-repo OWNER/REPO  public GitHub repository of --source-ref
+                   (default: $GH_REPO)
+  --source-commit SHA  build exactly this commit of --source-ref
+                   (default: its newest commit)
   --sample FILE    picture to upload (default: assets/sample.jpg; a real photo
                    with a face exercises face recognition best)
   --port ADDR      host port of the build instance (default: $BUILD_PORT)
@@ -55,7 +68,8 @@ Usage: $0 [options]
   --keep           keep the build instance running afterwards
   --force          rebuild even if dist/ already has a bundle for that version
   --upload         run upload.sh on the result (needs UPLOAD_TARGET)
-  --resolve        only print the latest immich release tag and exit
+  --resolve        only print the latest immich release tag and exit; with
+                   --source-ref: the name of the build and the commit
   -h, --help       this help
 
 Any option can also be set in config.env (see config.env.example).
@@ -65,6 +79,9 @@ EOF
 while [[ $# -gt 0 ]]; do
   case $1 in
     --version) VERSION=$2; shift 2 ;;
+    --source-ref)    SOURCE_REF=$2; shift 2 ;;
+    --source-repo)   SOURCE_REPO=$2; shift 2 ;;
+    --source-commit) SOURCE_COMMIT=$2; shift 2 ;;
     --sample)  SAMPLE=$2; shift 2 ;;
     --port)    BUILD_PORT=$2; shift 2 ;;
     --name)    BUILD_NAME=$2; shift 2 ;;
@@ -94,6 +111,44 @@ resolve_latest() {
   echo "$tag"
 }
 
+# Sets SOURCE_COMMIT (unless given) and TAG, which names the images and the bundle.
+resolve_source() {
+  local refs slug
+  [[ $SOURCE_REPO =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || die "--source-repo must be OWNER/REPO, got '$SOURCE_REPO'"
+  git check-ref-format --allow-onelevel "$SOURCE_REF" || die "invalid --source-ref '$SOURCE_REF'"
+  [[ $VERSION == latest ]] || die "a version and a source ref can't be combined"
+  SOURCE_URL=https://github.com/$SOURCE_REPO
+  if [[ -z $SOURCE_COMMIT && $SOURCE_REF =~ ^[0-9a-f]{40}$ ]]; then
+    SOURCE_COMMIT=$SOURCE_REF
+  elif [[ -z $SOURCE_COMMIT ]]; then
+    # "-C /": the git config of this checkout (e.g. the token in CI) must not be used
+    # "-C /": don't use the git config of this checkout (e.g. the token in CI)
+    refs=$(GIT_TERMINAL_PROMPT=0 git -C / ls-remote "$SOURCE_URL" \
+      "refs/heads/$SOURCE_REF" "refs/tags/$SOURCE_REF" "refs/tags/$SOURCE_REF^{}") ||
+      die "can't read $SOURCE_URL - does it exist and is it public?"
+    # a branch wins over a tag; "^{}" is the commit an annotated tag points to
+    SOURCE_COMMIT=$(awk '
+      $2 ~ "^refs/heads/" { head = $1 } $2 ~ "^refs/tags/" { tag = $1 } $2 ~ /\^\{\}$/ { peeled = $1 }
+      END { print head ? head : peeled ? peeled : tag }' <<<"$refs")
+    [[ -n $SOURCE_COMMIT ]] || die "no branch or tag '$SOURCE_REF' in $SOURCE_URL"
+  fi
+  [[ $SOURCE_COMMIT =~ ^[0-9a-f]{40}$ ]] || die "--source-commit must be a full commit SHA"
+  slug=${SOURCE_REF//[^A-Za-z0-9_.-]/-}
+  [[ $SOURCE_REF == "$SOURCE_COMMIT" ]] && slug=commit
+  TAG=source-${slug:0:80}-${SOURCE_COMMIT:0:12}
+}
+
+if [[ -n $SOURCE_REF ]]; then
+  need git awk
+  resolve_source
+elif [[ $SOURCE_REPO != "$GH_REPO" || -n $SOURCE_COMMIT ]]; then
+  die "--source-repo and --source-commit need --source-ref"
+fi
+
+if [[ $RESOLVE_ONLY == 1 && -n $SOURCE_REF ]]; then
+  echo "$TAG $SOURCE_COMMIT"
+  exit 0
+fi
 if [[ $RESOLVE_ONLY == 1 ]]; then   # used by CI to decide whether to build
   need curl jq sed
   resolve_latest
@@ -104,13 +159,19 @@ need docker curl jq tar gzip sha256sum awk sed patch
 need_compose
 [[ -f $SAMPLE ]] || die "sample picture not found: $SAMPLE"
 
-if [[ $VERSION == latest ]]; then
+if [[ -n $SOURCE_REF ]]; then
+  docker buildx version >/dev/null 2>&1 || die "'docker buildx' is required to build the images"
+elif [[ $VERSION == latest ]]; then
   TAG=$(resolve_latest)
 else
   TAG=$VERSION
   [[ $TAG == v* ]] || TAG=v$TAG
 fi
-log "immich release: $TAG"
+if [[ -n $SOURCE_REF ]]; then
+  log "immich source: $SOURCE_REPO, $SOURCE_REF ($SOURCE_COMMIT) -> $TAG"
+else
+  log "immich release: $TAG"
+fi
 
 BUNDLE_NAME=immich-bundle-$TAG
 BUNDLE_TAR=$DIST_DIR/$BUNDLE_NAME.tar
@@ -125,13 +186,27 @@ BUNDLE=$WORK_DIR/$TAG/$BUNDLE_NAME
 rm -rf "$BUNDLE" && mkdir -p "$INST" "$BUNDLE" "$DIST_DIR"
 
 # ------------------------------------------------------ upstream files ------
-DL=https://github.com/$GH_REPO/releases/download/$TAG
-log "downloading docker-compose.yml and example.env for $TAG"
-curl -fsSL -o "$BUNDLE/docker-compose.upstream.yml" "$DL/docker-compose.yml"
-curl -fsSL -o "$BUNDLE/example.upstream.env"        "$DL/example.env"
-for f in hwaccel.ml.yml hwaccel.transcoding.yml; do   # optional, handy offline
-  curl -fsSL -o "$BUNDLE/$f" "$DL/$f" 2>/dev/null || rm -f "$BUNDLE/$f"
-done
+if [[ -n $SOURCE_REF ]]; then
+  SRC=$WORK_DIR/$TAG/src
+  log "downloading the source"
+  rm -rf "$SRC" && git init -q "$SRC"
+  GIT_TERMINAL_PROMPT=0 git -C "$SRC" fetch -q --depth 1 "$SOURCE_URL" "$SOURCE_COMMIT" ||
+    die "commit $SOURCE_COMMIT not found in $SOURCE_URL"
+  git -C "$SRC" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  cp "$SRC/docker/docker-compose.yml" "$BUNDLE/docker-compose.upstream.yml"
+  cp "$SRC/docker/example.env"        "$BUNDLE/example.upstream.env"
+  for f in hwaccel.ml.yml hwaccel.transcoding.yml; do
+    if [[ -f $SRC/docker/$f ]]; then cp "$SRC/docker/$f" "$BUNDLE/$f"; fi
+  done
+else
+  DL=https://github.com/$GH_REPO/releases/download/$TAG
+  log "downloading docker-compose.yml and example.env for $TAG"
+  curl -fsSL -o "$BUNDLE/docker-compose.upstream.yml" "$DL/docker-compose.yml"
+  curl -fsSL -o "$BUNDLE/example.upstream.env"        "$DL/example.env"
+  for f in hwaccel.ml.yml hwaccel.transcoding.yml; do   # optional, handy offline
+    curl -fsSL -o "$BUNDLE/$f" "$DL/$f" 2>/dev/null || rm -f "$BUNDLE/$f"
+  done
+fi
 
 # ------------------------------------------------------ build instance ------
 # The build instance runs the same patched compose file that goes into the
@@ -180,8 +255,23 @@ retry() {
 }
 
 dc config -q || die "generated compose file is invalid"
+PULL=()   # all services
+if [[ -n $SOURCE_REF ]]; then
+  # Same image names as in the compose file, so it needs no changes. The tag
+  # exists in no registry, so nothing can replace these images by accident.
+  build_image() { # NAME DOCKERFILE CONTEXT
+    log "building $1 from source"
+    docker buildx build --load -t "ghcr.io/immich-app/$1:$TAG" -f "$2" \
+      --build-arg "BUILD_SOURCE_REF=$SOURCE_REF" --build-arg "BUILD_SOURCE_COMMIT=$SOURCE_COMMIT" "$3"
+  }
+  retry 2 build_image immich-server "$SRC/server/Dockerfile" "$SRC" || die "building immich-server failed"
+  retry 2 build_image immich-machine-learning "$SRC/machine-learning/Dockerfile" "$SRC/machine-learning" ||
+    die "building immich-machine-learning failed"
+  rm -rf "$SRC"
+  mapfile -t PULL < <(dc config --services | grep -vxE 'immich-server|immich-machine-learning')
+fi
 log "pulling images"
-retry 5 dc pull || die "pulling images failed"
+retry 5 dc pull "${PULL[@]}" || die "pulling images failed"
 
 # PostgreSQL major upgrades (14 -> 19 with immich v4) need the -upgrade variant
 # of immich's postgres image for one start: it runs pg_upgrade on the existing
@@ -308,7 +398,7 @@ for m in "${OCR_LIST[@]:1}"; do
 done
 
 SERVER_VERSION=$(curl -fsS "${AUTH[@]}" "$API/server/version" | jq -r '"v\(.major).\(.minor).\(.patch)"')
-[[ $SERVER_VERSION == "$TAG" ]] || warn "server reports $SERVER_VERSION, expected $TAG"
+[[ -n $SOURCE_REF || $SERVER_VERSION == "$TAG" ]] || warn "server reports $SERVER_VERSION, expected $TAG"
 
 # ------------------------------------------------------ export models -------
 log "exporting model cache"
@@ -361,7 +451,10 @@ jq -n --arg tag "$TAG" --arg server "$SERVER_VERSION" \
   --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg host "$(hostname)" \
   --arg arch "$(uname -m)" --rawfile images "$BUNDLE/images.txt" \
   --arg pgmajor "$DB_MAJOR" --arg pgupgrade "$DB_UPGRADE_IMAGE" \
-  '{immich_version:$tag, server_version:$server, built_at:$built, built_on:$host, arch:$arch,
+  --arg repo "$SOURCE_REPO" --arg ref "$SOURCE_REF" --arg commit "$SOURCE_COMMIT" \
+  '{immich_version:$tag, server_version:$server,
+    source:(if $ref == "" then null else {repository:$repo, ref:$ref, commit:$commit} end),
+    built_at:$built, built_on:$host, arch:$arch,
     postgres_major:($pgmajor | tonumber),
     postgres_upgrade_image:(if $pgupgrade == "" then null else $pgupgrade end),
     images: ($images | split("\n") | map(select(length>0) | split("\t")
@@ -375,7 +468,7 @@ tar -cf "$BUNDLE_TAR.partial" -C "$WORK_DIR/$TAG" "$BUNDLE_NAME"
 mv "$BUNDLE_TAR.partial" "$BUNDLE_TAR"
 rm -rf "$BUNDLE"   # everything is in the tar now; work/$TAG/cache stays for reference
 ( cd "$DIST_DIR" && sha256sum "$BUNDLE_NAME.tar" >"$BUNDLE_NAME.tar.sha256" )
-ln -sfn "$BUNDLE_NAME.tar" "$DIST_DIR/immich-bundle-latest.tar"
+if [[ -z $SOURCE_REF ]]; then ln -sfn "$BUNDLE_NAME.tar" "$DIST_DIR/immich-bundle-latest.tar"; fi
 
 log "done: $BUNDLE_TAR ($(du -h "$BUNDLE_TAR" | cut -f1))"
 
