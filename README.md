@@ -30,19 +30,15 @@ Offline bundles for [immich](https://immich.app), plus multi-instance deployment
 >    need neither GitHub Actions nor the `gh` CLI nor a GitHub account. They only
 >    download immich's public release files, container images and models.
 >    Use cron to follow new releases automatically (see [Build](#build)).
-> 2. **In a *private* GitHub repository** with the included workflow
->    ([Automated builds](#automated-builds-github-actions)). The simplest way
->    is to **fork** this repository: a fork of a private repository stays
->    private. Then enable Actions in your fork.
->    If you got the code from a *public* copy, don't fork it, because forks of
->    public repositories are always public. Create a private copy instead:
->    ```sh
->    # first create an empty *private* repository, e.g. YOU/immich-bundle
->    git clone --bare https://github.com/mrwiora/immich-bundle
->    git -C immich-bundle.git push --mirror https://github.com/YOU/immich-bundle
->    ```
->    As a safeguard, the workflow only attaches the bundle to a release if the
->    repository is private.
+> 2. **On GitHub, in your own *private* repository.** This repository is a
+>    template:
+>    [**create your private copy**](https://github.com/new?template_owner=mrwiora&template_name=immich-bundle&visibility=private),
+>    then start the included workflow. The bundles appear as releases that only
+>    you can see. See [Your own private builds](#your-own-private-builds-on-github).
+>
+>    **Don't fork** this repository for that: forks of a public repository are
+>    always public, and the workflow never attaches a bundle to a release in a
+>    public repository.
 >
 > Keep the bundles to yourself or your own organisation, and don't upload them
 > anywhere public. This note is not legal advice. If you want to pass bundles
@@ -229,10 +225,54 @@ UPLOAD_TARGET=/mnt/share/immich-bundle           # local / mounted directory
 
 Then use `./build.sh --upload`, or `./upload.sh dist/immich-bundle-v3.0.1.tar*`.
 
+## Your own private builds on GitHub
+
+You need a GitHub account, but no server and no local Docker.
+
+1. **Create your copy:** open
+   [this link](https://github.com/new?template_owner=mrwiora&template_name=immich-bundle&visibility=private)
+   (or click *Use this template → Create a new repository*). Check that
+   **Private** is selected, then create the repository.
+2. **Build:** in your new repository, open *Actions → Build bundle → Run
+   workflow*. Leave the version empty to get the latest immich release.
+3. **Download:** when the run has finished, the bundle is under *Releases*,
+   split into parts. Download all of them, or use the `gh` CLI:
+   ```sh
+   gh release download v3.0.1 --repo YOU/immich-bundle
+   cat immich-bundle-v3.0.1.tar.part-* > immich-bundle-v3.0.1.tar
+   sha256sum -c immich-bundle-v3.0.1.tar.sha256
+   ```
+4. **Install:** continue with [Deploy](#deploy-offline-host).
+
+From then on, the workflow checks for a new immich release every night and
+builds it automatically. To give someone else access to your bundles, you
+would have to add them as a collaborator. Check the licence note at the top
+first.
+
+**Updates:** your `build.yml` only holds the schedule and your settings. It
+calls [`bundle.yml`](.github/workflows/bundle.yml) from
+`mrwiora/immich-bundle`, and the scripts and patches come from there too, so
+you get fixes without doing anything. This also means that code from this
+repository runs with write access to your copy and with the upload secrets you
+set. To decide yourself when it changes, edit the `uses:` line in your
+`.github/workflows/build.yml`:
+
+| `uses:` | effect |
+|---|---|
+| `mrwiora/immich-bundle/.github/workflows/bundle.yml@main` | always the current version (default) |
+| `mrwiora/immich-bundle/.github/workflows/bundle.yml@<commit sha>` | pinned to a version you have reviewed |
+| `./.github/workflows/bundle.yml` | the scripts and `patches/` in your own copy. Needed for your own changes and for a self-hosted runner. You have to bring in updates yourself |
+
+**Costs:** builds in a private repository use the Actions minutes included in
+your GitHub plan, and the hosted runner is smaller than in a public repository
+(2 instead of 4 CPUs). If it is too small, use a
+[self-hosted runner](#github-hosted-or-self-hosted-runner).
+
 ## Automated builds (GitHub Actions)
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) runs every night.
-It builds a bundle only when a new immich release exists.
+[`.github/workflows/build.yml`](.github/workflows/build.yml) runs every night
+and calls [`bundle.yml`](.github/workflows/bundle.yml), which builds a bundle
+only when a new immich release exists.
 
 - **Record of built versions:** each built version gets a release in this
   repository with the same tag (e.g. `v3.0.1`). A version that already has a
@@ -292,7 +332,10 @@ git clone https://github.com/OWNER/REPO && cd REPO
 ./ci/setup-runner-debian.sh --url https://github.com/OWNER/REPO --token <TOKEN>
 ```
 
-Then set the variable `BUILD_RUNNER=immich-bundle`. The script does four
+Then set the variable `BUILD_RUNNER=immich-bundle`. In a copy created from the
+template, also change the `uses:` line in `.github/workflows/build.yml` to
+`./.github/workflows/bundle.yml`, because GitHub doesn't let a workflow from
+another owner's repository use your self-hosted runners. The script does four
 things:
 
 - installs Docker from `download.docker.com`
