@@ -1,0 +1,69 @@
+name: Upstream changes
+
+# Opens an issue in *your* repository when the main branch of
+# mrwiora/immich-bundle has changed. GitHub then notifies you like for any other
+# issue. Delete or disable this workflow if you don't want that.
+#
+# The last reported commit is stored in the issue text, so closing an issue is
+# fine, but deleting it means its changes are reported again. Before the first
+# issue, the starting point is the day this repository was created.
+
+on:
+  schedule:
+    - cron: '43 5 * * *'   # daily; does nothing unless something has changed
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: upstream-changes
+
+jobs:
+  notify:
+    if: github.repository != 'mrwiora/immich-bundle'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compare with the last reported commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: mrwiora/immich-bundle
+        run: |
+          head=$(gh api "repos/$UPSTREAM/commits/main" --jq .sha)
+          base=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=all&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq '[.[].body // "" | capture("<!-- upstream:(?<sha>[0-9a-f]{40}) -->").sha][0] // ""')
+          if [[ -z $base ]]; then
+            created=$(gh api "repos/$GITHUB_REPOSITORY" --jq .created_at)
+            base=$(gh api "repos/$UPSTREAM/commits?sha=main&until=$created&per_page=1" --jq '.[0].sha // ""')
+          fi
+          echo "last reported: ${base:-none}, current: $head"
+          if [[ $base == "$head" ]]; then
+            echo "::notice::no changes in $UPSTREAM"
+            exit 0
+          fi
+
+          body=$RUNNER_TEMP/body.md
+          cmp=$RUNNER_TEMP/compare.json
+          {
+            echo "The \`main\` branch of [$UPSTREAM](https://github.com/$UPSTREAM) has changed."
+            echo
+            # fails if the old commit is gone, e.g. after a force push
+            if [[ -n $base ]] && gh api "repos/$UPSTREAM/compare/$base...$head" >"$cmp"; then
+              echo "**[Show all changes](https://github.com/$UPSTREAM/compare/$base...$head)**"
+              echo
+              echo "Commits:"
+              # in backticks, so that "#1" and "@name" don't become links or mentions
+              jq -r '.commits[-50:][] | "- `\(.sha[:7])` `\(.commit.message | split("\n")[0] | gsub("`"; "'"'"'"))`"' "$cmp"
+              echo
+              echo "Files:"
+              jq -r '.files[:100][] | "- `\(.filename)` (\(.status))"' "$cmp"
+            else
+              echo "**[Show the latest commits](https://github.com/$UPSTREAM/commits/main)**"
+            fi
+            echo
+            echo "**What to do:** see [Updates](https://github.com/$UPSTREAM#updates). Then close this issue."
+            echo
+            echo "<!-- upstream:$head -->"
+          } >"$body"
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Upstream changed: $UPSTREAM ${head:0:7}" --body-file "$body"

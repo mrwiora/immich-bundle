@@ -1,11 +1,73 @@
 # immich-bundle
 
 Offline bundles for [immich](https://immich.app), plus multi-instance deployment.
+A bundle is one file with everything a server **without internet access** needs
+to run immich: container images, machine-learning models and an installer.
+
+## Quick start
+
+There are no ready-made bundles to download here
+([why?](#why-there-are-no-bundles-to-download)). You build your own, in one of
+two ways:
+
+| | A: on GitHub | B: on your own machine |
+|---|---|---|
+| You need | a GitHub account | Linux with Docker (Debian recommended) |
+| New immich versions | built automatically every night | run `build.sh` again, or use cron |
+
+### 1. Build the bundle
+
+**A: on GitHub**
+
+1. [**Create your private copy**](https://github.com/new?template_owner=mrwiora&template_name=immich-bundle&visibility=private)
+   of this repository. Enter a name, e.g. `immich-bundle`, and check that
+   **Private** is selected. Don't use *Fork*: forks of a public repository are
+   always public, and then the bundle is not attached.
+2. In your copy, open *Actions → Build bundle → Run workflow* and click the
+   green button. Leave the version empty for the latest immich release.
+3. Wait until the run is green (about 15 minutes).
+4. Open *Releases* in your copy and download all `.part-*` files and the
+   `.sha256` file. Then put the parts together (replace `v4.0.1` with your
+   version):
+   ```sh
+   cat immich-bundle-v4.0.1.tar.part-* > immich-bundle-v4.0.1.tar
+   sha256sum -c immich-bundle-v4.0.1.tar.sha256
+   ```
+
+**B: on your own machine**
+
+```sh
+git clone https://github.com/mrwiora/immich-bundle && cd immich-bundle
+./build.sh            # -> dist/immich-bundle-vX.Y.Z.tar
+```
+
+### 2. Install it on the offline server
+
+Copy the `.tar` file to the server, which needs Docker with the compose plugin.
+Then run:
+
+```sh
+tar -xf immich-bundle-v4.0.1.tar
+cd immich-bundle-v4.0.1
+./deploy.sh --name immich --dir /srv/immich --port 2283 --start
+```
+
+Open `http://<server>:2283` and create the admin account.
+
+### 3. Upgrade later
+
+Back up the database and read the immich release notes. Then repeat step 2 with
+the newer bundle and the same `--name` and `--dir`. Your settings and data are
+kept. Details: [Deploy](#deploy-offline-host).
+
+If you chose A, your copy also tells you when this repository changes, see
+[Updates](#updates).
+
+## Why there are no bundles to download
 
 > [!IMPORTANT]
-> **No pre-built bundles are published here. Build your own. It takes one command.**
 >
-> **Why:** a bundle contains the machine-learning models that immich normally
+> A bundle contains the machine-learning models that immich normally
 > downloads by itself on first use. Not all of them may be passed on freely.
 > The face recognition model (`buffalo_l` by
 > [InsightFace](https://github.com/deepinsight/insightface#license)) is
@@ -16,33 +78,14 @@ Offline bundles for [immich](https://immich.app), plus multi-instance deployment
 > references to be distributed alongside. For that reason, this repository
 > only ships the **tooling**, not the result.
 >
-> **What you can do:** build the bundles yourself, for your own use. You
-> download the same files immich would download on your server anyway. You
-> just do it once, in advance. You have two options:
->
-> 1. **On premise, without GitHub**, on any Linux machine with Docker (Debian
->    recommended):
->    ```sh
->    git clone https://github.com/mrwiora/immich-bundle && cd immich-bundle
->    ./build.sh            # -> dist/immich-bundle-vX.Y.Z.tar
->    ```
->    `build.sh`, `deploy.sh` and `upload.sh` are plain shell scripts. They
->    need neither GitHub Actions nor the `gh` CLI nor a GitHub account. They only
->    download immich's public release files, container images and models.
->    Use cron to follow new releases automatically (see [Build](#build)).
-> 2. **On GitHub, in your own *private* repository.** This repository is a
->    template:
->    [**create your private copy**](https://github.com/new?template_owner=mrwiora&template_name=immich-bundle&visibility=private),
->    then start the included workflow. The bundles appear as releases that only
->    you can see. See [Your own private builds](#your-own-private-builds-on-github).
->
->    **Don't fork** this repository for that: forks of a public repository are
->    always public, and the workflow never attaches a bundle to a release in a
->    public repository.
+> Building a bundle for your own use is different: you download the same files
+> immich would download on your server anyway. You just do it once, in advance.
 >
 > Keep the bundles to yourself or your own organisation, and don't upload them
 > anywhere public. This note is not legal advice. If you want to pass bundles
 > on, check the licences of everything they contain first.
+
+## How it works
 
 `build.sh` automates the manual steps for the latest release:
 
@@ -71,6 +114,9 @@ Offline bundles for [immich](https://immich.app), plus multi-instance deployment
    result.
 
 ## Build
+
+`build.sh`, `deploy.sh` and `upload.sh` are plain shell scripts. They need neither
+GitHub Actions nor the `gh` CLI nor a GitHub account.
 
 Requirements: `docker` with the compose plugin, `curl`, `jq`, `tar`, `gzip`,
 `sha256sum`, `patch`.
@@ -259,43 +305,57 @@ Then use `./build.sh --upload`, or `./upload.sh dist/immich-bundle-v3.0.1.tar*`.
 
 ## Your own private builds on GitHub
 
-You need a GitHub account, but no server and no local Docker.
-
-1. **Create your copy:** open
-   [this link](https://github.com/new?template_owner=mrwiora&template_name=immich-bundle&visibility=private)
-   (or click *Use this template → Create a new repository*). Check that
-   **Private** is selected, then create the repository.
-2. **Build:** in your new repository, open *Actions → Build bundle → Run
-   workflow*. Leave the version empty to get the latest immich release.
-3. **Download:** when the run has finished, the bundle is under *Releases*,
-   split into parts. Download all of them, or use the `gh` CLI:
-   ```sh
-   gh release download v3.0.1 --repo YOU/immich-bundle
-   cat immich-bundle-v3.0.1.tar.part-* > immich-bundle-v3.0.1.tar
-   sha256sum -c immich-bundle-v3.0.1.tar.sha256
-   ```
-4. **Install:** continue with [Deploy](#deploy-offline-host).
-
-From then on, the workflow checks for a new immich release every night and
-builds it automatically. To give someone else access to your bundles, you
-would have to add them as a collaborator. Check the licence note at the top
+How to create your copy is described in the [Quick start](#quick-start). From
+then on, it checks for a new immich release every night and builds it
+automatically. Only you can see the repository and its releases. To give
+someone else access to your bundles, you would have to add them as a
+collaborator. Check the [licence note](#why-there-are-no-bundles-to-download)
 first.
 
-**Updates:** your `build.yml` only holds the schedule and your settings. It
-calls [`bundle.yml`](.github/workflows/bundle.yml) from
-`mrwiora/immich-bundle`, and the scripts and patches come from there too, so
-you get fixes without doing anything. This also means that code from this
-repository runs with write access to your copy and with the upload secrets you
-set. To decide yourself when it changes, edit the `uses:` line in your
+### Updates
+
+**You are notified automatically.** The workflow
+[`upstream.yml`](.github/workflows/upstream.yml) checks every day whether the
+`main` branch of `mrwiora/immich-bundle` has changed. If so, it opens an issue
+in your copy with the list of commits and files. GitHub notifies you about it
+as long as you *watch* your copy and have notifications turned on
+(*Settings → Notifications* in your account). If you don't want this, turn it off under
+*Actions → Upstream changes → ⋯ → Disable workflow*.
+
+**What to do when such an issue arrives** depends on the `uses:` line in your
 `.github/workflows/build.yml`:
 
-| `uses:` | effect |
-|---|---|
-| `mrwiora/immich-bundle/.github/workflows/bundle.yml@main` | always the current version (default) |
-| `mrwiora/immich-bundle/.github/workflows/bundle.yml@<commit sha>` | pinned to a version you have reviewed |
-| `./.github/workflows/bundle.yml` | the scripts and `patches/` in your own copy. Needed for your own changes and for a self-hosted runner. You have to bring in updates yourself |
+| `uses:` | which scripts are used | what to do |
+|---|---|---|
+| `mrwiora/immich-bundle/.github/workflows/bundle.yml@main` (default) | always the current ones | Nothing, the next build uses them. Exception: if the issue lists `build.yml` or `upstream.yml`, copy that file's new content into your copy |
+| `mrwiora/immich-bundle/.github/workflows/bundle.yml@<commit sha>` | the version you have reviewed | Review the changes, then replace the commit SHA |
+| `./.github/workflows/bundle.yml` | the scripts and `patches/` in your own copy | Bring in the changes yourself, see below |
 
-**Costs:** builds in a private repository use the Actions minutes included in
+With the default, code from this repository runs with write access to your copy
+and with the upload secrets you set, and changes to it take effect without your
+review. Use a commit SHA if you don't want that. Use your own copy of the
+scripts if you change them or `patches/`, or for a self-hosted runner.
+
+To bring all files of your own copy up to date:
+
+```sh
+git clone https://github.com/YOU/immich-bundle && cd immich-bundle
+git fetch https://github.com/mrwiora/immich-bundle main
+git checkout FETCH_HEAD -- .
+git diff --cached          # this also replaces your own changes: check them here
+git commit -m "Update from upstream" && git push
+```
+
+To undo the replacement of a single file before committing, e.g. your `uses:`
+line: `git checkout HEAD -- .github/workflows/build.yml`.
+
+**Without a copy on GitHub**, subscribe to the
+[feed of the `main` branch](https://github.com/mrwiora/immich-bundle/commits/main.atom)
+in a feed reader, and update your clone with `git pull`.
+
+### Costs
+
+Builds in a private repository use the Actions minutes included in
 your GitHub plan, and the hosted runner is smaller than in a public repository
 (2 instead of 4 CPUs). If it is too small, use a
 [self-hosted runner](#github-hosted-or-self-hosted-runner).
@@ -311,8 +371,8 @@ only when a new immich release exists.
   release is skipped.
 - **Release files:** the release holds `manifest.json`, the patched
   `docker-compose.yml`, `example.env`, the checksums and the bundle itself.
-  The bundle is only attached if the repository is **private** (see the note
-  at the top). In a public repository it is left out automatically.
+  The bundle is only attached if the repository is **private** (see
+  [why](#why-there-are-no-bundles-to-download)). In a public repository it is left out automatically.
   Release assets are limited to 2 GiB each, so the bundle is split into
   `.part-NN` files. Put it back together with:
   `cat immich-bundle-vX.Y.Z.tar.part-* > immich-bundle-vX.Y.Z.tar`.
